@@ -401,7 +401,7 @@ representation にする。
 
 ### 11.1 ModelRunner
 
-model は `ModelRunner` trait 越しに使う。crate 本体は default では concrete model runner を公開せず、example と test support に deterministic toy 実装を置く。consumer (`takos/containers/agent`) は自前の chat runner を持ち込み、本 crate は embeddings backend (`openai-embeddings` feature) のみを OpenAI-compatible backend として公開する。
+model は `ModelRunner` trait 越しに使う。crate 本体は default では concrete model runner を公開せず、example と test support に deterministic toy 実装を置く。consumer (library 組み込み側) は自前の chat runner を持ち込み、本 crate は embeddings backend (`openai-embeddings` feature) のみを OpenAI-compatible backend として公開する。
 
 `OpenAiEmbeddingConfig` / `OpenAiCompatibleEmbedder` の `Debug` は API key
 を `[REDACTED]` と表示する。これは secret storage の代替ではなく、key lifecycle

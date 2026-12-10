@@ -499,7 +499,7 @@ CI は stable で fmt / default library check / clippy / test / rustdoc を、Ru
 
 - [`docs/agent-runtime.md`](docs/agent-runtime.md) — agent runtime の境界
 - [`examples/demo.rs`](examples/demo.rs) / [`examples/object_demo.rs`](examples/object_demo.rs) — 最小の組み込み例
-- `takos/containers/agent/` — Takos の service wrapper (ecosystem checkout 内)
+- `takos/src/worker/application/services/agent/` — Takos 本体の現行 pure JS/TS in-process agent loop (ecosystem checkout 内)
 
 ## ライセンス
 
