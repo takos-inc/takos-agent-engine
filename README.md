@@ -35,7 +35,7 @@ MSRV (Minimum Supported Rust Version) は Rust 1.85 です。
 
 ```toml
 [dependencies]
-takos-agent-engine = { git = "https://github.com/tako0614/takos-agent-engine", rev = "<commit-sha>", features = ["openai-embeddings"] }
+takos-agent-engine = { git = "https://github.com/takos-inc/takos-agent-engine", rev = "<commit-sha>", features = ["openai-embeddings"] }
 ```
 
 利用できる feature flag:
