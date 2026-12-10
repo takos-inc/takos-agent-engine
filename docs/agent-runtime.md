@@ -1,6 +1,6 @@
 # Agent Runtime
 
-> Takos agent runtime の current 実装境界と Rust executor の役割。
+> Rust executor を組み込む際の runtime 境界仕様。なお、Takos 本体の現行 agent loop は pure JS/TS (`takos/src/worker/application/services/agent/`) で自己完結しており、`takos/containers/agent/` の Rust container wrapper は退役済みです。
 
 ## Authority
 
@@ -106,9 +106,8 @@ modelにはbounded preview/referenceを返します。
 ## Source owners
 
 - engine library: `takos-agent-engine/`
-- Takos executor wrapper: `takos/containers/agent/`
-- product agent-control RPC / 永続 state / tools: `takos/src/worker/`
-- Capsule / ContainerService deployment and OpenTofu Run ledger: `takosumi/`
+- Takos in-process JS/TS agent loop / 永続 state / tools: `takos/src/worker/`
+- Capsule / OpenTofu Run ledger: `takosumi/`
 
 ## Checks
 

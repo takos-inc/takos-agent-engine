@@ -5,9 +5,9 @@ takos-agent-engine は、Rust 製のサービスに LLM (大規模言語モデ�
 構造化し、覚え続ける agent を作れます。
 
 これは単体で動くサービスではなく、ライブラリです。engine 本体は状態を持たず、storage / LLM / embedding / tool
-実行はすべて trait 経由で注入します。engine library の開発はこの repository で行い、HTTP server などで engine を包む
-service wrapper は ecosystem checkout の `takos/containers/agent/` が持ちます。agent runtime の境界は
-[Agent Runtime](docs/agent-runtime.md) を参照してください。
+実行はすべて trait 経由で注入します。Takos 本体の agent loop は pure JS/TS の in-process Worker runtime へ移行済みであり、
+この repository は Rust サービス向けの独立した再利用可能 library crate として維持されます。runtime 境界の歴史的背景と
+Rust 組み込み時の契約は [Agent Runtime](docs/agent-runtime.md) を参照してください。
 
 ## できること
 
