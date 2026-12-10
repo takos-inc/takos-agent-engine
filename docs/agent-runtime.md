@@ -1,118 +1,41 @@
-# Agent Runtime
+# Agent Runtime Integration Contract
 
-> Rust executor を組み込む際の runtime 境界仕様。なお、Takos 本体の現行 agent loop は pure JS/TS (`takos/src/worker/application/services/agent/`) で自己完結しており、`takos/containers/agent/` の Rust container wrapper は退役済みです。
+Integration boundaries for Rust services embedding `takos-agent-engine`.
 
-## Authority
+> Note: Takos itself runs its production agent loop natively in pure JavaScript/TypeScript inside the Worker runtime (`takos/src/worker/application/services/agent/`). The legacy Rust container wrapper (`takos/containers/agent/`) has been retired.
 
-Takos Worker が product state の唯一の永続 authority です。
+## Authority Boundaries
 
-- Thread message、summary、explicit memory、retrieval indexes
-- Run lifecycle、cancel、lease、usage、event
-- managed/custom skill catalog
-- static tool policy、installed Capsule / external MCP discovery、tool execution
+When a host control plane embeds `takos-agent-engine` as a run-scoped executor:
 
-`takos-agent` container は run-scoped executor です。
+- **Host control plane owns durable product state**:
+  - Conversation threads, messages, summaries, explicit memory, and retrieval indexes
+  - Run lifecycle, lease management, cancellation, usage accounting, and event streams
+  - Skill catalogs, tool policy enforcement, external MCP discovery, and tool authorization
+- **Embedded `takos-agent-engine` owns bounded loop execution**:
+  - Graph step and tool-round budget enforcement
+  - Provider-neutral transcript assembly and native `tool_call_id` correlation
+  - Execution-kind classification (read-only parallelization vs. side-effecting sequential barriers)
+  - Optional run-scoped checkpointing (`LoopStateRepository`)
 
-- bounded graph loop と cancellation
-- product から渡された structured history の model context 化
-- provider adapter と native tool-call / tool-result correlation
-- remote tool bridge
-- run-scoped checkpoint (product recovery authorityではない)
+Do not treat ephemeral worker disks or in-memory state as durable recovery authority. Host applications managing their own history should pass `ExecutionProfile::ExternalContext` so the engine executes the streamlined 5-node model/tool loop without duplicating host history into local raw/abstract memory stores.
 
-container の disk、pool slot、process lifetime は product state の正本 (正とする情報)ではありません。sleep / restart / 別 slotでも、次の
-run は Takos Worker の canonical history から再構築します。`takos-agent-engine` の file-backed repository と
-`resume_loop` は library consumer が永続 backendをinjectする場合のprimitiveであり、Takos wrapperのcrash recoveryを
-意味しません。
+## Tool & Idempotency Contract
 
-Takos wrapperは`ExecutionProfile::ExternalContext`を明示します。このprofileはengineのmemory-aware defaultを他consumer向けに
-残したまま、ingest / session reload / local embedding・activation / tool-result persistence / overflow / distillation nodeを通らない
-5-node model/tool loopを選びます。Worker history、current user、current-turn tool transcriptはそれぞれ専用のstructured fieldでmodelへ
-一度だけ渡し、engineのsession/memory string contextへ複製しません。graph/tool budget、timeout、cancellation、checkpoint、native
-tool-call ID、`SessionResponse.turn_messages`はmemory-aware profileと共通です。
+1. **Tool catalog**: The host owns the authoritative tool list, authorization checks, and side-effect classification (`ToolExecutor::execution_kind`). Unclassified calls default to side-effecting.
+2. **Idempotency propagation**: `ToolExecutor::execute_with_context` provides `session_id`, `loop_id`, a deterministic `idempotency_key`, timeout, and `CancellationToken`. Side-effecting executors must propagate `idempotency_key` to their durable storage/API fence and cancel child requests when signaled.
+3. **Indeterminate outcomes**: Read-only timeouts may return structured tool errors to the model. Post-dispatch timeouts or cancellations of side-effecting calls return `EngineError::ToolOutcomeIndeterminate` with the `idempotency_key` so the host never guesses or blindly retries unknown mutations.
+4. **Payload bounds**: Tool results are bounded by `max_tool_result_bytes` and `context_budget.reserve_tools`. Persist large outputs externally as durable artifacts and return compact previews/references to the engine.
 
-永続 recoveryを使うlibrary consumerは`RunOptions.loop_id`にcaller-stable IDを渡します。checkpointはschema version、
-profile固有`graph_id`、session / loop identityを照合するため、別graphや別runの状態を誤って再開しません。Takos wrapperは
-引き続きWorker canonical historyからrunを再構築し、container checkpointをproduct authorityにはしません。
+## Transcript & Correlation Protocol
 
-## Runtime flow
+- Canonical tool calls use the flat `{ id, name, arguments }` representation.
+- Provider adapters must preserve exact `tool_call_id` values across assistant calls, tool execution events, and tool-result messages.
+- Context trimming treats each assistant tool-call message and its matching tool-result messages as an indivisible group so orphaned tool exchanges are never sent to an LLM provider.
 
-```text
-Takos Worker
-  ├─ queue / Run state / lease / cancellation
-  ├─ canonical Thread history + retrieved context
-  └─ tool catalog + authorization + execution
-           │ run-scoped agent-control RPC
-           ▼
-takos-agent container
-  ├─ provider-neutral structured transcript
-  ├─ model adapter
-  ├─ bounded takos-agent-engine graph
-  └─ remote tool bridge
-           │ correlated tool_call_id
-           └──────────────► Takos Worker
-```
-
-Takosumi は Capsule / ContainerService のdeploy、credential、Run / StateVersion / Output / audit boundaryを管理します。
-Takos固有のconversation、memory、skill、tool-control RPCはTakos Workerが所有します。
-
-## Tool boundary
-
-Model-visible catalogの正本はTakos Workerです。
-
-- Takos core toolは小さいstatic catalogとしてWorkerに残す
-- computer / Git / general file / storage / Web searchはinstalled Capsuleまたはexternal MCPからdiscoverする
-- `toolbox`が選択的catalogの入口になる
-- authorization、side-effect classification、idempotencyはWorkerで強制する
-
-engineの`semantic_search_memory` / `graph_search_memory` / `provenance_lookup` / `timeline_search`はmemory-aware library
-consumer向けprimitiveです。Takos production wrapperはexternal-context profileを使うため、これらをlocal product memory authorityや
-turn-local duplicate memoryとして実行しません。
-
-memory-aware consumer向けの4 memory toolはstandard graphがcurrent sessionを強制します。modelが別sessionをargumentsへ
-入れても上書きし、vector / graph / provenance / timelineの各層でscopeを再検証します。
-
-## History and model protocol
-
-Workerのconversation-history responseは`system` / `user` / `assistant` / `tool` role、`tool_calls`、`tool_call_id`を保持した
-provider-neutral transcriptへnormalizeします。current user messageは`SessionRequest`、過去履歴は`RunOptions`でengineへ渡し、
-重複させません。
-
-Takosのcanonical `tool_calls` wire shapeはflatな`{ id, name, arguments }`です。OpenAIのnested `function` shapeはprovider
-adapterの内側だけで扱い、Rust history readerは保存済み移行データを読む期間に限ってlegacy nested shapeも受理します。
-history trimはassistant callと対応する全tool resultを不可分単位にし、orphan/incomplete exchangeをproviderへ送りません。
-
-model adapterはassistant tool call IDを保存し、同じIDをtool execution、event、tool-result messageへ通します。parallel callを
-nameや配列順だけで相関しません。
-
-`ToolExecutor::execution_kind` は各callを read-only / side-effecting に分類します。engineは隣接するread-only callだけを
-parallel実行し、side-effecting callをprovider順のbarrierとして直列実行します。未分類はside-effecting扱いで安全側に倒して
-します。call数・ID / name・argumentsはdispatch前に検証し、上限超過を黙ってdropしません。
-
-wrapperは`ToolExecutor::execute_with_context`で渡される`session_id`、`loop_id`、`idempotency_key`、timeout、
-cancellation tokenをWorker control RPCまで伝播します。Workerの永続 tool operationはengine keyをconditional
-create / lookupのfenceとして使い、同じkeyの再送で副作用を二重実行しません。`recovery_is_idempotent`は、このend-to-end
-fenceが実在するcallにだけtrueを返します。
-
-read-only callのtimeoutは通常のtool errorとしてmodelへ返せます。side-effecting callはdispatch後にtimeout /
-cancellationになってもremote commitの有無をengineから判定できないため、`ToolOutcomeIndeterminate`でrunを停止します。
-wrapperはこの状態を一般的な失敗へ潰さず、idempotency keyとともにWorkerへ返します。子process / HTTP requestの中止・reapは
-executor実装の責務です。
-
-tool-result envelopeはmemory-aware / external-contextの両profileで`max_tool_result_bytes`以内へ縮約し、current turn全体も
-`reserve_tools`以内にclampします。correlation messageは落とさず、超過内容をstructured previewへ変換します。engine local
-storeにfull resultを残す前提にはしません。完全なlarge outputはWorker/tool実装が永続 artifact/objectへ先に保存し、
-modelにはbounded preview/referenceを返します。
-
-## Source owners
-
-- engine library: `takos-agent-engine/`
-- Takos in-process JS/TS agent loop / 永続 state / tools: `takos/src/worker/`
-- Capsule / OpenTofu Run ledger: `takosumi/`
-
-## Checks
+## Verification Commands
 
 ```bash
-cd takos-agent-engine
 cargo fmt --all --check
 cargo check --locked --lib --no-default-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
