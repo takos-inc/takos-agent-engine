@@ -576,7 +576,7 @@ impl GraphNode for ExecuteToolsNode {
                 options,
                 state.session_id,
                 state.loop_id,
-                config.tools.max_tool_result_bytes,
+                &config.tools,
             )
             .await?;
             terminal_error = phase_results.values().find_map(|result| match result {
@@ -758,7 +758,7 @@ async fn execute_tool_phase(
     options: &ResolvedRunOptions,
     session_id: SessionId,
     loop_id: LoopId,
-    max_result_bytes: usize,
+    tools_config: &ToolsConfig,
 ) -> Result<std::collections::HashMap<usize, Result<ToolCallResult>>> {
     // A JoinSet is scoped to one read-only phase (or one side-effecting call).
     // Dropping the node future aborts every still-running task in this phase.
@@ -770,16 +770,20 @@ async fn execute_tool_phase(
         let timeout = options.tool_timeout;
         let call = prep.call.clone();
         let tool_name = call.name.clone();
+        let tools_config = tools_config.clone();
         let context = ToolExecutionContext {
             session_id,
             loop_id,
             idempotency_key: prep.operation_key.clone(),
             timeout,
-            max_result_bytes,
+            max_result_bytes: tools_config.max_tool_result_bytes,
             cancellation_token: cancellation.clone(),
         };
         join_set.spawn(async move {
-            let exec_future = executor.execute_with_context(context, call);
+            let exec_future = crate::tools::executor::scope_active_tools_config(
+                tools_config,
+                executor.execute_with_context(context, call),
+            );
             let outcome = if let Some(token) = cancellation {
                 tokio::select! {
                     biased;
