@@ -317,7 +317,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::config::{ContextBudgetConfig, EngineConfig, ToolsConfig};
-    use crate::domain::{DistillationState, LoopStatus, RawNode, RawNodeKind};
+    use crate::domain::{
+        AbstractNode, AbstractNodeMetadata, DistillationState, GraphFragment, LoopStatus, RawNode,
+        RawNodeKind, References,
+    };
     use crate::engine::execution_graph::{
         ExecutionGraph, ExecutionProfile, ExecutionState, GraphNode, GraphRunner, NodeOutcome,
         ResolvedRunOptions, RunOptions, DEFAULT_EDGE,
@@ -2756,5 +2759,280 @@ mod tests {
             assistant_output_operation_key(loop_id),
             format!("loop:{loop_id}:assistant_output")
         );
+    }
+
+    #[derive(Debug)]
+    struct CrossSessionMemoryProbeModelRunner {
+        calls: AtomicUsize,
+        foreign_session: SessionId,
+        foreign_abstract_id: AbstractNodeId,
+        observed_tool_messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ModelRunner for CrossSessionMemoryProbeModelRunner {
+        async fn run(&self, input: ModelInput) -> Result<ModelOutput> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(ModelOutput {
+                    assistant_message: None,
+                    tool_calls: vec![
+                        ToolCallRequest {
+                            id: Some("ext-timeline-unscoped".to_string()),
+                            name: "timeline_search".to_string(),
+                            arguments: serde_json::json!({ "limit": 999 }),
+                        },
+                        ToolCallRequest {
+                            id: Some("ext-timeline-foreign".to_string()),
+                            name: "timeline_search".to_string(),
+                            arguments: serde_json::json!({
+                                "session_id": self.foreign_session.to_string(),
+                                "limit": 999,
+                            }),
+                        },
+                        ToolCallRequest {
+                            id: Some("ext-semantic-foreign".to_string()),
+                            name: "semantic_search_memory".to_string(),
+                            arguments: serde_json::json!({
+                                "query": "session-a top secret",
+                                "target": "raw",
+                                "top_k": 999,
+                                "session_id": self.foreign_session.to_string(),
+                            }),
+                        },
+                        ToolCallRequest {
+                            id: Some("ext-graph-foreign".to_string()),
+                            name: "graph_search_memory".to_string(),
+                            arguments: serde_json::json!({
+                                "start_node_id": self.foreign_abstract_id.to_string(),
+                                "max_depth": 99,
+                                "max_hits": 999,
+                            }),
+                        },
+                        ToolCallRequest {
+                            id: Some("ext-provenance-foreign".to_string()),
+                            name: "provenance_lookup".to_string(),
+                            arguments: serde_json::json!({
+                                "abstract_node_id": self.foreign_abstract_id.to_string(),
+                                "limit": 999,
+                            }),
+                        },
+                    ],
+                    usage: None,
+                });
+            }
+
+            let tool_payloads = input
+                .turn_messages
+                .iter()
+                .filter(|message| message.role == ConversationRole::Tool)
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>();
+            *self
+                .observed_tool_messages
+                .lock()
+                .expect("observed tool messages lock") = tool_payloads;
+
+            Ok(ModelOutput {
+                assistant_message: Some("probe complete".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn external_context_with_default_tool_executor_isolates_sessions_and_enforces_config(
+    ) -> Result<()> {
+        let mut deps = build_demo_deps();
+        let session_a = SessionId::new();
+        let session_b = SessionId::new();
+
+        let raw_a = RawNode::text(
+            RawNodeKind::UserUtterance,
+            Some(session_a),
+            None,
+            "user",
+            "session-a top secret",
+            0.9,
+            Vec::new(),
+        );
+        deps.repository.insert_raw(raw_a.clone()).await?;
+        let emb_a = deps.embedder.embed_text("session-a top secret").await?;
+        deps.vector_index
+            .index_raw_with_session(raw_a.id, emb_a, Some(session_a))
+            .await?;
+        let mut abs_a = AbstractNode::new(
+            "secret-abstract",
+            "session-a confidential summary",
+            References {
+                raw_node_ids: vec![raw_a.id],
+                abstract_node_ids: Vec::new(),
+            },
+            GraphFragment::default(),
+            AbstractNodeMetadata::default(),
+        );
+        abs_a.session_id = Some(session_a);
+        deps.repository.insert_abstract(abs_a.clone()).await?;
+        deps.graph_repository.index_abstract(&abs_a).await?;
+
+        for index in 0..4 {
+            let raw_b = RawNode::text(
+                RawNodeKind::UserUtterance,
+                Some(session_b),
+                None,
+                "user",
+                format!("session-b item {index}"),
+                0.5,
+                Vec::new(),
+            );
+            deps.repository.insert_raw(raw_b).await?;
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        deps.model_runner = Arc::new(CrossSessionMemoryProbeModelRunner {
+            calls: AtomicUsize::new(0),
+            foreign_session: session_a,
+            foreign_abstract_id: abs_a.id,
+            observed_tool_messages: observed.clone(),
+        });
+
+        let mut config = EngineConfig::default();
+        config.tools.max_timeline_search_limit = 2;
+        config.tools.memory_search = false;
+
+        let response = run_turn_with_options(
+            &config,
+            &deps,
+            SessionRequest {
+                session_id: Some(session_b),
+                user_message: "probe".to_string(),
+                plan: None,
+            },
+            RunOptions {
+                execution_profile: ExecutionProfile::ExternalContext,
+                ..RunOptions::default()
+            },
+        )
+        .await?;
+
+        assert_eq!(response.status, LoopStatus::Finished);
+        assert_eq!(
+            response.assistant_message.as_deref(),
+            Some("probe complete")
+        );
+        let payloads = observed.lock().expect("observed tool messages").clone();
+        assert_eq!(payloads.len(), 5);
+        for payload in &payloads {
+            assert!(
+                !payload.contains("session-a top secret")
+                    && !payload.contains("session-a confidential summary"),
+                "ExternalContext with DefaultToolExecutor leaked foreign session data: {payload}"
+            );
+        }
+        let unscoped_timeline: crate::tools::TimelineSearchResult =
+            serde_json::from_str(&payloads[0]).expect("timeline result json");
+        assert_eq!(
+            unscoped_timeline.raw_nodes.len(),
+            2,
+            "live ToolsConfig limit must be enforced under ExternalContext"
+        );
+        assert!(unscoped_timeline
+            .raw_nodes
+            .iter()
+            .all(|node| node.session_id == Some(session_b)));
+        assert!(
+            payloads[2].contains("disabled"),
+            "disabled memory_search must be enforced under ExternalContext: {}",
+            payloads[2]
+        );
+        assert!(payloads[3].contains("error"));
+        assert!(payloads[4].contains("error"));
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    struct RaisedBoundsTimelineModelRunner {
+        calls: AtomicUsize,
+        observed_count: Arc<Mutex<Option<usize>>>,
+    }
+
+    #[async_trait]
+    impl ModelRunner for RaisedBoundsTimelineModelRunner {
+        async fn run(&self, input: ModelInput) -> Result<ModelOutput> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(ModelOutput {
+                    assistant_message: None,
+                    tool_calls: vec![ToolCallRequest {
+                        id: Some("raised-timeline".to_string()),
+                        name: "timeline_search".to_string(),
+                        arguments: serde_json::json!({ "limit": 120 }),
+                    }],
+                    usage: None,
+                });
+            }
+            let result_json = input
+                .turn_messages
+                .iter()
+                .find(|message| message.role == ConversationRole::Tool)
+                .map(|message| message.content.clone())
+                .expect("tool result message");
+            let parsed: crate::tools::TimelineSearchResult =
+                serde_json::from_str(&result_json).expect("timeline result json");
+            *self.observed_count.lock().expect("observed count") = Some(parsed.raw_nodes.len());
+            Ok(ModelOutput {
+                assistant_message: Some("raised bounds respected".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_tool_executor_respects_operator_raised_bounds_in_memory_aware_mode(
+    ) -> Result<()> {
+        let mut deps = build_demo_deps();
+        let session_id = SessionId::new();
+        for index in 0..105 {
+            let raw = RawNode::text(
+                RawNodeKind::Note,
+                Some(session_id),
+                None,
+                "user",
+                format!("n{index}"),
+                0.5,
+                Vec::new(),
+            );
+            deps.repository.insert_raw(raw).await?;
+        }
+
+        let observed_count = Arc::new(Mutex::new(None));
+        deps.model_runner = Arc::new(RaisedBoundsTimelineModelRunner {
+            calls: AtomicUsize::new(0),
+            observed_count: observed_count.clone(),
+        });
+
+        let mut config = EngineConfig::default();
+        config.context_budget.total_tokens = 128_000;
+        config.context_budget.reserve_tools = 64_000;
+        config.tools.max_timeline_search_limit = 120;
+
+        let response = run_turn(
+            &config,
+            &deps,
+            SessionRequest {
+                session_id: Some(session_id),
+                user_message: "check timeline".to_string(),
+                plan: None,
+            },
+        )
+        .await?;
+
+        assert_eq!(response.status, LoopStatus::Finished);
+        assert_eq!(
+            *observed_count.lock().expect("observed count"),
+            Some(106),
+            "operator-raised max_timeline_search_limit above default 100 must not be re-clamped down"
+        );
+        Ok(())
     }
 }

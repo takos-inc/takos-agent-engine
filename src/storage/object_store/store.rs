@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -8,7 +10,6 @@ use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::domain::{AbstractNode, DistillationState, RawNode};
@@ -77,7 +78,8 @@ impl FileObjectStore {
     /// Returns an [`EngineError::Storage`] when the on-disk layout cannot be
     /// created or the index rebuild fails on a corrupt store.
     pub async fn open_async(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref().to_path_buf();
+        let root = normalize_root_path(root.as_ref())?;
+        validate_and_create_root(&root).await?;
         // The agent opens a brand-new `FileObjectStore` per run on a directory
         // shared by every run for the same (space, installation). A per-instance
         // gate would NOT serialize two such runs, so their interleaved
@@ -101,13 +103,25 @@ impl FileObjectStore {
     pub(super) async fn lock(&self) -> Result<StoreGuard<'_>> {
         let process_guard = self.gate.lock().await;
         let lock_path = self.root.join(".store.lock");
+        self.validate_managed_path(&lock_path).await?;
         let lock_file = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)?;
+            let mut options = OpenOptions::new();
+            options.create(true).read(true).write(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = options.open(&lock_path)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "object store lock path is not a regular file: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
             file.lock_exclusive()?;
             Ok(file)
         })
@@ -121,17 +135,13 @@ impl FileObjectStore {
     }
 
     async fn validate_root_boundary(&self) -> Result<()> {
-        let metadata = fs::symlink_metadata(&self.root).await.map_err(|err| {
-            EngineError::Storage(format!(
-                "failed to inspect object store root {}: {err}",
-                self.root.display()
-            ))
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(EngineError::Storage(format!(
-                "object store root must be a real directory, not a symlink: {}",
-                self.root.display()
-            )));
+        validate_real_dir_no_symlink(&self.root, "object store root").await?;
+        if let Some(parent) = self
+            .root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            validate_real_dir_no_symlink(parent, "object store root parent").await?;
         }
         Ok(())
     }
@@ -160,8 +170,11 @@ impl FileObjectStore {
             self.session_index_dir(),
             self.loop_index_dir(),
             self.timeline_index_dir(),
+            self.raw_timeline_shard_dir(),
             self.backlog_index_dir(),
             self.vector_index_dir(),
+            self.raw_embedding_shard_dir(),
+            self.abstract_embedding_shard_dir(),
         ] {
             self.ensure_real_directory(&directory).await?;
         }
@@ -176,6 +189,7 @@ impl FileObjectStore {
                 directory.display()
             ))
         })?;
+        self.validate_managed_path(directory).await?;
         let metadata = fs::symlink_metadata(directory).await.map_err(|err| {
             EngineError::Storage(format!(
                 "failed to inspect object store directory {}: {err}",
@@ -192,6 +206,7 @@ impl FileObjectStore {
     }
 
     async fn validate_managed_path(&self, path: &Path) -> Result<()> {
+        self.validate_root_boundary().await?;
         let relative = path.strip_prefix(&self.root).map_err(|_| {
             EngineError::Storage(format!(
                 "object store path escapes root: {}",
@@ -200,6 +215,15 @@ impl FileObjectStore {
         })?;
         let mut current = self.root.clone();
         for component in relative.components() {
+            match component {
+                Component::Normal(_) => {}
+                _ => {
+                    return Err(EngineError::Storage(format!(
+                        "object store path contains invalid component: {}",
+                        path.display()
+                    )));
+                }
+            }
             current.push(component);
             match fs::symlink_metadata(&current).await {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -227,7 +251,7 @@ impl FileObjectStore {
         self.replay_journal_unlocked().await?;
         let mut metadata = self.ensure_metadata_unlocked().await?;
         if self.read_index_version().await? == Some(INDEX_VERSION)
-            && self.indexes_pass_sanity_check().await
+            && self.indexes_pass_sanity_check().await?
             && self.indexes_are_complete().await?
             && self.embedding_indexes_are_complete().await?
         {
@@ -359,10 +383,12 @@ impl FileObjectStore {
         }
         let mut shard_ids: HashSet<Id> = HashSet::new();
         for shard_path in self.list_embedding_shard_paths(shard_dir).await? {
+            self.validate_managed_path(&shard_path).await?;
             match self.try_read_json::<IdManifest<Id>>(&shard_path).await {
                 Ok(Some(manifest)) => shard_ids.extend(manifest.ids),
                 Ok(None) => {}
-                Err(_) => return Ok(false),
+                Err(err) if is_corrupt_quarantined_error(&err) => return Ok(false),
+                Err(err) => return Err(err),
             }
         }
         for path in body_paths {
@@ -382,86 +408,89 @@ impl FileObjectStore {
         Ok(true)
     }
 
-    async fn indexes_pass_sanity_check(&self) -> bool {
+    async fn indexes_pass_sanity_check(&self) -> Result<bool> {
         // Touch the canonical materialized indexes that downstream callers
-        // depend on. If any of them fail to parse, fall through to a rebuild
-        // rather than surfacing a Storage error for what's a recoverable
-        // on-disk inconsistency.
+        // depend on. If any regular index file fails to parse as JSON, fall
+        // through to a rebuild. Symlink rejections and other storage errors
+        // propagate and fail closed.
         for path in [
             self.undistilled_index_path(),
             self.pushed_undistilled_index_path(),
         ] {
-            if !path_index_is_parseable_or_missing(&path).await {
-                return false;
+            if !self.path_index_is_parseable_or_missing(&path).await? {
+                return Ok(false);
             }
         }
         // Every sharded index file (timeline + per-session embeddings) must
-        // parse too; a corrupt shard forces a rebuild.
+        // parse too; a corrupt regular shard forces a rebuild while symlink or
+        // boundary violations fail closed.
         for shard_dir in [
             self.raw_timeline_shard_dir(),
             self.raw_embedding_shard_dir(),
             self.abstract_embedding_shard_dir(),
         ] {
-            let Ok(shard_paths) = self.list_paths(&shard_dir).await else {
-                return false;
-            };
+            let shard_paths = self.list_paths(&shard_dir).await?;
             for path in shard_paths {
-                if !path_index_is_parseable_or_missing(&path).await {
-                    return false;
+                if !self.path_index_is_parseable_or_missing(&path).await? {
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
+    }
+
+    /// Returns `Ok(true)` when the managed index path is absent or parses as
+    /// JSON, `Ok(false)` when a regular file contains invalid JSON, and `Err`
+    /// on symlink/boundary or IO failures.
+    async fn path_index_is_parseable_or_missing(&self, path: &Path) -> Result<bool> {
+        match self.read_managed_bytes_optional(path).await? {
+            Some(payload) => Ok(serde_json::from_slice::<serde_json::Value>(&payload).is_ok()),
+            None => Ok(true),
+        }
     }
 
     async fn read_index_version(&self) -> Result<Option<u32>> {
         let path = self.index_version_path();
-        match fs::read(&path).await {
-            Ok(payload) => {
+        match self.read_managed_bytes_optional(&path).await? {
+            Some(payload) => {
                 let text = String::from_utf8_lossy(&payload);
                 Ok(text.trim().parse::<u32>().ok())
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(EngineError::Storage(format!(
-                "failed to read object store index version {}: {err}",
-                path.display()
-            ))),
+            None => Ok(None),
         }
     }
 
     async fn write_index_version(&self) -> Result<()> {
         let path = self.index_version_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await.map_err(|err| {
-                EngineError::Storage(format!(
-                    "failed to create object store index version parent {}: {err}",
-                    parent.display()
-                ))
-            })?;
-        }
-        fs::write(&path, INDEX_VERSION.to_string().as_bytes())
+        self.write_bytes_atomic(&path, INDEX_VERSION.to_string().as_bytes())
             .await
-            .map_err(|err| {
-                EngineError::Storage(format!(
-                    "failed to write object store index version {}: {err}",
-                    path.display()
-                ))
-            })
     }
 
     async fn rebuild_indexes_unlocked(&self, metadata: &mut StoreMetadata) -> Result<()> {
-        if fs::try_exists(&self.index_root()).await.map_err(|err| {
-            EngineError::Storage(format!(
-                "failed to probe object store index root {}: {err}",
-                self.index_root().display()
-            ))
-        })? {
-            fs::remove_dir_all(self.index_root()).await.map_err(|err| {
-                EngineError::Storage(format!(
-                    "failed to reset object store index root {}: {err}",
-                    self.index_root().display()
-                ))
-            })?;
+        let index_root = self.index_root();
+        self.validate_managed_path(&index_root).await?;
+        match fs::symlink_metadata(&index_root).await {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(EngineError::Storage(format!(
+                    "managed object store path is not a real directory: {}",
+                    index_root.display()
+                )));
+            }
+            Ok(_) => {
+                fs::remove_dir_all(&index_root).await.map_err(|err| {
+                    EngineError::Storage(format!(
+                        "failed to reset object store index root {}: {err}",
+                        index_root.display()
+                    ))
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(EngineError::Storage(format!(
+                    "failed to probe object store index root {}: {err}",
+                    index_root.display()
+                )));
+            }
         }
         self.ensure_index_layout().await?;
 
@@ -854,49 +883,49 @@ impl FileObjectStore {
         self.list_paths(shard_dir).await
     }
 
-    #[allow(clippy::unused_self)] // grouped with FileObjectStore for cohesion
     pub(super) async fn write_json<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {
-        self.validate_managed_path(path).await?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await.map_err(|err| {
-                EngineError::Storage(format!(
-                    "failed to create parent directory {}: {err}",
-                    parent.display()
-                ))
-            })?;
-            self.validate_managed_path(parent).await?;
-        }
         let payload = serde_json::to_vec_pretty(value).map_err(|err| {
             EngineError::Storage(format!(
                 "failed to serialize object store payload {}: {err}",
                 path.display()
             ))
         })?;
+        self.write_bytes_atomic(path, &payload).await
+    }
+
+    async fn write_bytes_atomic(&self, path: &Path, payload: &[u8]) -> Result<()> {
+        self.validate_managed_path(path).await?;
+        if let Some(parent) = path.parent() {
+            self.ensure_real_directory(parent).await?;
+        }
         // Unique temp name (not a deterministic `<stem>.tmp`) so two writers
         // staging the same target never clobber each other's staging file — the
         // rename is then always tmp -> target with no cross-writer ENOENT. The
         // `.tmp` extension keeps it out of every `*.json` index/body listing.
         // [S1]
-        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = fs::File::create(&temporary).await.map_err(|err| {
-            EngineError::Storage(format!(
-                "failed to create temporary object {}: {err}",
-                temporary.display()
-            ))
-        })?;
-        file.write_all(&payload).await.map_err(|err| {
-            EngineError::Storage(format!(
-                "failed to write temporary object {}: {err}",
-                temporary.display()
-            ))
-        })?;
-        file.sync_all().await.map_err(|err| {
-            EngineError::Storage(format!(
-                "failed to sync temporary object {}: {err}",
-                temporary.display()
-            ))
-        })?;
-        drop(file);
+        let temporary = temporary_path_for(path);
+        let temp_path = temporary.clone();
+        let bytes = payload.to_vec();
+        tokio::task::spawn_blocking(move || write_temp_file_sync(&temp_path, &bytes))
+            .await
+            .map_err(|err| {
+                EngineError::Storage(format!(
+                    "temporary object write task failed for {}: {err}",
+                    temporary.display()
+                ))
+            })?
+            .map_err(|err| {
+                EngineError::Storage(format!(
+                    "failed to write temporary object {}: {err}",
+                    temporary.display()
+                ))
+            })?;
+        // Re-check before renaming so a pre-existing symlink at `path` fails
+        // closed instead of being silently replaced.
+        if let Err(err) = self.validate_managed_path(path).await {
+            let _ = fs::remove_file(&temporary).await;
+            return Err(err);
+        }
         if let Err(err) = fs::rename(&temporary, path).await {
             // Best-effort cleanup so a failed rename does not leak the staged
             // temp file (a hard kill mid-write can still leave one, which is
@@ -913,13 +942,53 @@ impl FileObjectStore {
         Ok(())
     }
 
-    #[allow(clippy::unused_self)] // grouped with FileObjectStore for cohesion
-    async fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {
+    async fn read_managed_bytes_optional(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.validate_managed_path(path).await?;
-        let payload = fs::read(path).await.map_err(|err| {
-            EngineError::Storage(format!("failed to read object {}: {err}", path.display()))
-        })?;
-        match serde_json::from_slice(&payload) {
+        let read_path = path.to_path_buf();
+        match tokio::task::spawn_blocking(move || read_regular_file_sync(&read_path))
+            .await
+            .map_err(|err| {
+                EngineError::Storage(format!(
+                    "object read task failed for {}: {err}",
+                    path.display()
+                ))
+            })? {
+            Ok(payload) => Ok(Some(payload)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(EngineError::Storage(format!(
+                "failed to read object {}: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    async fn read_managed_bytes_required(&self, path: &Path) -> Result<Vec<u8>> {
+        self.validate_managed_path(path).await?;
+        let read_path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || read_regular_file_sync(&read_path))
+            .await
+            .map_err(|err| {
+                EngineError::Storage(format!(
+                    "object read task failed for {}: {err}",
+                    path.display()
+                ))
+            })?
+            .map_err(|err| {
+                EngineError::Storage(format!("failed to read object {}: {err}", path.display()))
+            })
+    }
+
+    async fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {
+        let payload = self.read_managed_bytes_required(path).await?;
+        self.deserialize_or_quarantine(path, &payload).await
+    }
+
+    async fn deserialize_or_quarantine<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+        payload: &[u8],
+    ) -> Result<T> {
+        match serde_json::from_slice(payload) {
             Ok(value) => Ok(value),
             Err(err) if path == self.journal_path() => Err(EngineError::Storage(format!(
                 "failed to deserialize recovery journal {}; manual recovery is required: {err}",
@@ -954,24 +1023,28 @@ impl FileObjectStore {
         &self,
         path: &Path,
     ) -> Result<Option<T>> {
-        match fs::try_exists(path).await {
-            Ok(true) => self.read_json(path).await.map(Some),
-            Ok(false) => Ok(None),
-            Err(err) => Err(EngineError::Storage(format!(
-                "failed to probe object {}: {err}",
-                path.display()
-            ))),
+        match self.read_managed_bytes_optional(path).await? {
+            Some(payload) => self
+                .deserialize_or_quarantine(path, &payload)
+                .await
+                .map(Some),
+            None => Ok(None),
         }
     }
 
-    #[allow(clippy::unused_self)] // grouped with FileObjectStore for cohesion
     pub(super) async fn remove_file_if_exists(&self, path: &Path) -> Result<()> {
         self.validate_managed_path(path).await?;
-        match fs::try_exists(path).await {
-            Ok(true) => fs::remove_file(path).await.map_err(|err| {
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err(EngineError::Storage(format!(
+                    "object store refuses symlink path component: {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => fs::remove_file(path).await.map_err(|err| {
                 EngineError::Storage(format!("failed to remove object {}: {err}", path.display()))
             }),
-            Ok(false) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(EngineError::Storage(format!(
                 "failed to probe object {} for removal: {err}",
                 path.display()
@@ -979,12 +1052,17 @@ impl FileObjectStore {
         }
     }
 
-    #[allow(clippy::unused_self)] // grouped with FileObjectStore for cohesion
     async fn list_paths(&self, directory: &Path) -> Result<Vec<PathBuf>> {
         self.validate_managed_path(directory).await?;
-        match fs::try_exists(directory).await {
-            Ok(false) => return Ok(Vec::new()),
-            Ok(true) => {}
+        match fs::symlink_metadata(directory).await {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(EngineError::Storage(format!(
+                    "managed object store path is not a real directory: {}",
+                    directory.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => {
                 return Err(EngineError::Storage(format!(
                     "failed to probe object store directory {}: {err}",
@@ -1004,6 +1082,18 @@ impl FileObjectStore {
                 Ok(Some(entry)) => {
                     let path = entry.path();
                     if path.extension().and_then(|value| value.to_str()) == Some("json") {
+                        let file_type = entry.file_type().await.map_err(|err| {
+                            EngineError::Storage(format!(
+                                "failed to inspect object store entry {}: {err}",
+                                path.display()
+                            ))
+                        })?;
+                        if file_type.is_symlink() {
+                            return Err(EngineError::Storage(format!(
+                                "object store refuses symlink path component: {}",
+                                path.display()
+                            )));
+                        }
                         paths.push(path);
                     }
                 }
@@ -1034,6 +1124,7 @@ impl FileObjectStore {
     }
 
     async fn reap_stale_temporary_files_unlocked(&self) -> Result<()> {
+        self.validate_root_boundary().await?;
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let mut pending = vec![root];
@@ -1448,8 +1539,9 @@ impl FileObjectStore {
     }
 
     async fn sync_directory(&self, directory: &Path) -> Result<()> {
+        self.validate_managed_path(directory).await?;
         let directory = directory.to_path_buf();
-        tokio::task::spawn_blocking(move || File::open(&directory)?.sync_all())
+        tokio::task::spawn_blocking(move || sync_directory_sync(&directory))
             .await
             .map_err(|err| EngineError::Storage(format!("directory sync task failed: {err}")))?
             .map_err(|err| EngineError::Storage(format!("failed to sync directory: {err}")))
@@ -1466,6 +1558,183 @@ impl FileObjectStore {
     }
 }
 
+fn normalize_root_path(root: &Path) -> Result<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return Err(EngineError::Storage(
+            "object store root path must not be empty".to_string(),
+        ));
+    }
+    let normalized: PathBuf = root.components().collect();
+    if normalized.as_os_str().is_empty() {
+        return Err(EngineError::Storage(
+            "object store root path must not be empty".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+async fn validate_real_dir_no_symlink(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).await.map_err(|err| {
+        EngineError::Storage(format!(
+            "failed to inspect {label} {}: {err}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(EngineError::Storage(format!(
+            "{label} must be a real directory, not a symlink: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates `root` (and its nearest existing ancestor / immediate parent)
+/// against symlinks before creating any missing directory components.
+async fn validate_and_create_root(root: &Path) -> Result<()> {
+    match fs::symlink_metadata(root).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(EngineError::Storage(format!(
+                    "object store root must be a real directory, not a symlink: {}",
+                    root.display()
+                )));
+            }
+            if let Some(parent) = root
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                validate_real_dir_no_symlink(parent, "object store root parent").await?;
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(EngineError::Storage(format!(
+                "failed to inspect object store root {}: {err}",
+                root.display()
+            )));
+        }
+    }
+
+    let mut missing = vec![root.to_path_buf()];
+    let mut cursor = root.parent();
+    while let Some(parent) = cursor.filter(|parent| !parent.as_os_str().is_empty()) {
+        match fs::symlink_metadata(parent).await {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(EngineError::Storage(format!(
+                        "object store root parent must be a real directory, not a symlink: {}",
+                        parent.display()
+                    )));
+                }
+                if let Some(grandparent) = parent
+                    .parent()
+                    .filter(|grandparent| !grandparent.as_os_str().is_empty())
+                {
+                    validate_real_dir_no_symlink(grandparent, "object store root parent").await?;
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(parent.to_path_buf());
+                cursor = parent.parent();
+            }
+            Err(err) => {
+                return Err(EngineError::Storage(format!(
+                    "failed to inspect object store root parent {}: {err}",
+                    parent.display()
+                )));
+            }
+        }
+    }
+
+    for directory in missing.into_iter().rev() {
+        match fs::create_dir(&directory).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(EngineError::Storage(format!(
+                    "failed to create object store root {}: {err}",
+                    directory.display()
+                )));
+            }
+        }
+        validate_real_dir_no_symlink(&directory, "object store root").await?;
+    }
+    Ok(())
+}
+
+fn temporary_path_for(path: &Path) -> PathBuf {
+    let mut file_name = path
+        .file_name()
+        .map_or_else(|| OsString::from("object"), ToOwned::to_owned);
+    file_name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    path.with_file_name(file_name)
+}
+
+fn read_regular_file_sync(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "object store path is not a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut payload = Vec::new();
+    file.read_to_end(&mut payload)?;
+    Ok(payload)
+}
+
+fn write_temp_file_sync(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(payload)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn sync_directory_sync(directory: &Path) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    }
+    let file = options.open(directory)?;
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "managed object store path is not a real directory: {}",
+                directory.display()
+            ),
+        ));
+    }
+    file.sync_all()
+}
+
+fn is_corrupt_quarantined_error(err: &EngineError) -> bool {
+    matches!(err, EngineError::Storage(message) if message.starts_with("corrupt object "))
+}
+
 /// Process-wide registry mapping a canonical store root to the single gate
 /// shared by every `FileObjectStore` opened on that root. This is what makes
 /// concurrent runs on one (space, installation) directory mutually exclude even
@@ -1477,16 +1746,10 @@ fn store_gate_registry() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<Mutex
     REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// Fetch (or create) the shared gate for `root`. The key is the canonicalized
-/// path so two callers that name the same directory differently (relative vs
-/// absolute, symlinks) still share one gate; if canonicalization fails (e.g.
-/// the directory does not exist yet) we fall back to the literal path, which is
-/// still stable for the common case where every run passes the same string.
+/// Fetch (or create) the shared gate for a pre-validated `root`. The key is the
+/// canonicalized path so two callers that name the same directory differently
+/// (relative vs absolute) still share one gate.
 async fn shared_gate_for_root(root: &Path) -> Arc<Mutex<()>> {
-    // Best-effort: ensure the directory exists so canonicalization succeeds and
-    // produces a stable key. Ignore errors here — `ensure_layout` surfaces any
-    // real failure with a precise message right after.
-    let _ = fs::create_dir_all(root).await;
     let key = fs::canonicalize(root)
         .await
         .unwrap_or_else(|_| root.to_path_buf());
@@ -1593,17 +1856,6 @@ impl From<&RawNode> for RawIndexEntry {
             id: node.id,
             timestamp: node.timestamp,
         }
-    }
-}
-
-/// Returns `true` when the path is either absent or parses as JSON. This is a
-/// cheap sanity probe used by `ensure_indexes` to detect a corrupted
-/// materialized index without holding the index version marker hostage.
-async fn path_index_is_parseable_or_missing(path: &Path) -> bool {
-    match fs::read(path).await {
-        Ok(payload) => serde_json::from_slice::<serde_json::Value>(&payload).is_ok(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
     }
 }
 
@@ -1899,8 +2151,186 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link)
             .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
         assert!(FileObjectStore::open(&link).is_err());
+        assert!(
+            FileObjectStore::open(format!("{}/", link.display())).is_err(),
+            "trailing slash must not bypass symlink root rejection"
+        );
         let _ = std::fs::remove_file(link);
         let _ = std::fs::remove_dir_all(target);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_parent_does_not_create_store_outside_boundary() -> crate::Result<()> {
+        let base = temp_root("symlink-parent-base");
+        let outside = temp_root("symlink-parent-outside");
+        std::fs::create_dir_all(&base)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::fs::create_dir_all(&outside)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        let parent_link = base.join("link");
+        std::os::unix::fs::symlink(&outside, &parent_link)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        let nested_new = parent_link.join("sub").join("store");
+        assert!(
+            FileObjectStore::open_async(&nested_new).await.is_err(),
+            "opening beneath a symlinked parent must fail closed"
+        );
+        assert!(
+            !outside.join("sub").exists(),
+            "open_async must not create directories through a symlinked parent"
+        );
+
+        // Even when the leaf already exists inside the outside target, the
+        // symlinked parent must still be rejected.
+        let existing_leaf = outside.join("existing");
+        std::fs::create_dir_all(&existing_leaf)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(
+            FileObjectStore::open_async(parent_link.join("existing"))
+                .await
+                .is_err(),
+            "opening an existing dir through a symlinked parent must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(outside);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn store_lock_symlink_fails_closed_without_creating_or_locking_outside(
+    ) -> crate::Result<()> {
+        let root = temp_root("lock-symlink");
+        let outside = temp_root("lock-outside");
+        std::fs::create_dir_all(&root)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::fs::create_dir_all(&outside)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // Dangling symlink at .store.lock must not create a file outside root.
+        let outside_new = outside.join("must-not-be-created.lock");
+        let lock_path = root.join(".store.lock");
+        std::os::unix::fs::symlink(&outside_new, &lock_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(FileObjectStore::open_async(&root).await.is_err());
+        assert!(
+            !outside_new.exists(),
+            "dangling .store.lock symlink must not materialize an outside file"
+        );
+
+        // Symlink to an existing file outside root must also be rejected.
+        let _ = std::fs::remove_file(&lock_path);
+        let outside_existing = outside.join("existing.txt");
+        std::fs::write(&outside_existing, b"do-not-lock")
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::os::unix::fs::symlink(&outside_existing, &lock_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(FileObjectStore::open_async(&root).await.is_err());
+
+        // Positive control: removing the symlink allows normal open.
+        let _ = std::fs::remove_file(&lock_path);
+        let store = FileObjectStore::open_async(&root).await?;
+        assert!(store.root().join("store.json").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn index_version_and_sanity_check_reject_symlinks() -> crate::Result<()> {
+        let root = temp_root("index-symlinks");
+        let outside = temp_root("index-symlinks-outside");
+        std::fs::create_dir_all(&outside)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        let outside_version = outside.join("version.txt");
+        std::fs::write(&outside_version, b"5")
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        let outside_json = outside.join("index.json");
+        std::fs::write(&outside_json, b"[]")
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // 1. Seed a valid store, then replace indexes/.index-version with a symlink.
+        let store = FileObjectStore::open_async(&root).await?;
+        drop(store);
+        let version_path = root.join("indexes/.index-version");
+        std::fs::remove_file(&version_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::os::unix::fs::symlink(&outside_version, &version_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(
+            FileObjectStore::open_async(&root).await.is_err(),
+            "symlinked .index-version must fail closed"
+        );
+        std::fs::remove_file(&version_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::fs::write(&version_path, b"5")
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // 2. Replace canonical backlog index with a symlink to outside valid JSON.
+        let backlog_path = root.join("indexes/backlog/undistilled_raw.json");
+        std::fs::remove_file(&backlog_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::os::unix::fs::symlink(&outside_json, &backlog_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(
+            FileObjectStore::open_async(&root).await.is_err(),
+            "symlinked backlog index must fail closed"
+        );
+        std::fs::remove_file(&backlog_path)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::fs::write(&backlog_path, b"[]")
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // 3. Place a symlink shard under indexes/timeline/raw/*.json.
+        let timeline_shard = root.join("indexes/timeline/raw/20261228.json");
+        std::os::unix::fs::symlink(&outside_json, &timeline_shard)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(
+            FileObjectStore::open_async(&root).await.is_err(),
+            "symlinked timeline shard must fail closed"
+        );
+        std::fs::remove_file(&timeline_shard)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // 4. Replace indexes/timeline/raw directory itself with a symlink.
+        let timeline_dir = root.join("indexes/timeline/raw");
+        std::fs::remove_dir_all(&timeline_dir)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::os::unix::fs::symlink(&outside, &timeline_dir)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(
+            FileObjectStore::open_async(&root).await.is_err(),
+            "symlinked shard directory must fail closed rather than triggering rebuild"
+        );
+        std::fs::remove_file(&timeline_dir)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        std::fs::create_dir_all(&timeline_dir)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // 5. Dangling symlink read through try_read_json must fail closed, not return Ok(None).
+        let store = FileObjectStore::open_async(&root).await?;
+        let dangling = root.join("raw/dangling.json");
+        std::os::unix::fs::symlink(outside.join("does-not-exist.json"), &dangling)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+        assert!(
+            store.try_read_json::<Value>(&dangling).await.is_err(),
+            "dangling symlink must fail closed in try_read_json"
+        );
+        std::fs::remove_file(&dangling)
+            .map_err(|err| crate::EngineError::Storage(err.to_string()))?;
+
+        // Positive control: clean store still opens cleanly.
+        FileObjectStore::open_async(&root).await?;
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
         Ok(())
     }
 }
